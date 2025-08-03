@@ -1,0 +1,618 @@
+#include <algorithm>
+#include <iostream>
+#include <math.h>
+
+#include <Eigen/Dense>
+
+#include "../../NeuralAmpModelerCore/NAM/wavenet.h"
+#include "_wavenet.h"
+
+
+// DilatedConv ===================================================================
+
+nam::adjustable::wavenet::_DilatedConv::_DilatedConv(const int in_channels, const int out_channels,
+                                                     const int kernel_size, const int bias, const int dilation)
+{
+  this->set_size_(in_channels, out_channels, kernel_size, bias, dilation);
+}
+
+std::vector<float> nam::adjustable::wavenet::_DilatedConv::GetAdjustedWeights(const int size, const bool gated) const
+{
+  if (gated)
+  {
+    throw std::runtime_error("Gated dilated conv not implemented!");
+  }
+  std::vector<float> weights;
+  const long out_channels = size;
+  if (this->_weight.size() > 0)
+  {
+    const long in_channels = size;
+    // Crazy ordering because that's how it gets flattened.
+    for (auto i = 0; i < out_channels; i++)
+      for (auto j = 0; j < in_channels; j++)
+        for (size_t k = 0; k < this->_weight.size(); k++)
+          weights.push_back(this->_weight[k](i, j));
+  }
+  // Allow for no-bias:
+  if (this->_bias.size() > 0)
+  {
+    for (long i = 0; i < out_channels; i++)
+      weights.push_back(this->_bias(i));
+  }
+  return weights;
+}
+
+// Conv1x1 ===================================================================
+
+std::vector<float> nam::adjustable::wavenet::Conv1x1::GetAdjustedWeights(const int size) const
+{
+  // Goes to (size, size)
+  std::vector<float> weights;
+  for (int i = 0; i < size; i++)
+  {
+    for (int j = 0; j < size; j++)
+    {
+      weights.push_back(this->_weight(i, j));
+    }
+  }
+  if (this->has_bias())
+  {
+    for (int i = 0; i < size; i++)
+    {
+      weights.push_back(this->_bias(i));
+    }
+  }
+  return weights;
+}
+
+// InputMixin ===================================================================
+
+std::vector<float> nam::adjustable::wavenet::InputMixin::GetAdjustedWeights(const int size) const
+{
+  // Goes to (size, previous size)
+  std::vector<float> weights;
+  for (int i = 0; i < size; i++)
+  {
+    for (int j = 0; j < this->_weight.cols(); j++)
+    {
+      weights.push_back(this->_weight(i, j));
+    }
+  }
+  if (this->has_bias())
+  {
+    for (int i = 0; i < size; i++)
+    {
+      weights.push_back(this->_bias(i));
+    }
+  }
+  return weights;
+}
+
+// InputRechannel =============================================================
+
+std::vector<float> nam::adjustable::wavenet::InputRechannel::GetAdjustedWeights(const int size) const
+{
+  // Goes to (size, previous size)
+  std::vector<float> weights;
+  for (int i = 0; i < size; i++)
+  {
+    for (int j = 0; j < this->_weight.cols(); j++)
+    {
+      weights.push_back(this->_weight(i, j));
+    }
+  }
+  if (this->has_bias())
+  {
+    for (int i = 0; i < size; i++)
+    {
+      weights.push_back(this->_bias(i));
+    }
+  }
+  return weights;
+}
+
+// HeadRechannel =============================================================
+
+std::vector<float> nam::adjustable::wavenet::HeadRechannel::GetAdjustedWeights(const int size) const
+{
+  // Goes to (previous size, size) (output size unaffected)
+  std::vector<float> weights;
+  for (int i = 0; i < this->_weight.rows(); i++)
+  {
+    for (int j = 0; j < size; j++)
+    {
+      weights.push_back(this->_weight(i, j));
+    }
+  }
+  if (this->has_bias())
+  {
+    for (int i = 0; i < this->_bias.size(); i++)
+    {
+      weights.push_back(this->_bias(i));
+    }
+  }
+  return weights;
+}
+
+// Layer ======================================================================
+
+std::vector<float> nam::adjustable::wavenet::_Layer::GetAdjustedWeights(const int size) const
+{
+  // Must match order in set_weights_()
+  std::vector<float> weights;
+  const std::vector<float> conv_weights = this->_conv.GetAdjustedWeights(size, this->get_gated());
+  const std::vector<float> input_weights = this->_input_mixin.GetAdjustedWeights(size);
+  const std::vector<float> conv1x1_weights = this->_1x1.GetAdjustedWeights(size);
+  weights.insert(weights.end(), conv_weights.begin(), conv_weights.end());
+  weights.insert(weights.end(), input_weights.begin(), input_weights.end());
+  weights.insert(weights.end(), conv1x1_weights.begin(), conv1x1_weights.end());
+  return weights;
+}
+
+void nam::adjustable::wavenet::_Layer::SetMaxBufferSize(const int maxBufferSize)
+{
+  _input_mixin.SetMaxBufferSize(maxBufferSize);
+  _z.resize(get_channels(), maxBufferSize);
+  _1x1.SetMaxBufferSize(maxBufferSize);
+}
+
+void nam::adjustable::wavenet::_Layer::set_weights_(std::vector<float>::iterator& weights)
+{
+  this->_conv.set_weights_(weights);
+  this->_input_mixin.set_weights_(weights);
+  this->_1x1.set_weights_(weights);
+}
+
+void nam::adjustable::wavenet::_Layer::process_(const Eigen::MatrixXf& input, const Eigen::MatrixXf& condition,
+                                                Eigen::MatrixXf& head_input, Eigen::MatrixXf& output,
+                                                const long i_start, const long j_start, const int num_frames)
+{
+  const long ncols = (long)num_frames; // TODO clean this up
+  const long channels = this->get_channels();
+  // Input dilated conv
+  this->_conv.process_(input, this->_z, i_start, ncols, 0);
+  // Mix-in condition
+  _input_mixin.process_(condition, num_frames);
+  this->_z.leftCols(num_frames).noalias() += _input_mixin.GetOutput(num_frames);
+
+  if (!this->get_gated())
+  {
+    this->_activation->apply(this->_z.leftCols(num_frames));
+  }
+  else
+  {
+    // CAREFUL: .topRows() and .bottomRows() won't be memory-contiguous for a column-major matrix (Issue 125). Need to
+    // do this column-wise:
+    for (int i = 0; i < num_frames; i++)
+    {
+      this->_activation->apply(this->_z.block(0, i, channels, 1));
+      activations::Activation::get_activation("Sigmoid")->apply(this->_z.block(channels, i, channels, 1));
+    }
+    this->_z.block(0, 0, channels, num_frames).array() *= this->_z.block(channels, 0, channels, num_frames).array();
+  }
+
+  head_input.leftCols(num_frames).noalias() += this->_z.block(0, 0, channels, num_frames);
+  if (!this->get_gated())
+  {
+    _1x1.process_(_z, num_frames);
+  }
+  else
+  {
+    // Probably not RT-safe yet
+    _1x1.process_(_z.topRows(channels), num_frames);
+  }
+  output.middleCols(j_start, ncols).noalias() = input.middleCols(i_start, ncols) + _1x1.GetOutput(num_frames);
+}
+
+void nam::adjustable::wavenet::_Layer::set_num_frames_(const long num_frames)
+{
+  if (this->_z.rows() == this->_conv.get_out_channels() && this->_z.cols() == num_frames)
+    return; // Already has correct size
+
+  this->_z.resize(this->_conv.get_out_channels(), num_frames);
+  this->_z.setZero();
+}
+
+// LayerArray =================================================================
+
+#define LAYER_ARRAY_BUFFER_SIZE 65536
+
+nam::adjustable::wavenet::_LayerArray::_LayerArray(const int input_size, const int condition_size, const int head_size,
+                                                   const int channels, const int kernel_size,
+                                                   const std::vector<int>& dilations, const std::string activation,
+                                                   const bool gated, const bool head_bias)
+: _rechannel(input_size, channels, false)
+, _head_rechannel(channels, head_size, head_bias)
+{
+  for (size_t i = 0; i < dilations.size(); i++)
+    this->_layers.push_back(_Layer(condition_size, channels, kernel_size, dilations[i], activation, gated));
+  const long receptive_field = this->_get_receptive_field();
+  for (size_t i = 0; i < dilations.size(); i++)
+  {
+    this->_layer_buffers.push_back(Eigen::MatrixXf(channels, LAYER_ARRAY_BUFFER_SIZE + receptive_field - 1));
+    this->_layer_buffers[i].setZero();
+  }
+  this->_buffer_start = this->_get_receptive_field() - 1;
+}
+
+nam::wavenet::LayerArrayParams nam::adjustable::wavenet::_LayerArray::GetAdjustedLayerArrayParams(const int size) const
+{
+  const int input_size = (int)this->_rechannel.get_in_channels();
+  const int condition_size = this->_layers[0].GetConditionSize();
+  const int head_size = (int)this->_head_rechannel.get_out_channels();
+  const int channels = size;
+  const int kernel_size = (int)this->_layers[0].get_kernel_size();
+  std::vector<int> dilations;
+  for (const auto& layer : this->_layers)
+  {
+    dilations.push_back(layer.get_dilation());
+  }
+  const std::string activation = GetActivationName();
+  const bool gated = GetGated(); // TODO support gated activations.
+  const bool head_bias = this->_head_rechannel.has_bias();
+  return nam::wavenet::LayerArrayParams(
+    input_size, condition_size, head_size, channels, kernel_size, std::move(dilations), activation, gated, head_bias);
+}
+
+std::vector<float> nam::adjustable::wavenet::_LayerArray::GetAdjustedWeights(const int size) const
+{
+  std::vector<float> weights;
+  const std::vector<float> rechannel_weights = this->_rechannel.GetAdjustedWeights(size);
+  weights.insert(weights.end(), rechannel_weights.begin(), rechannel_weights.end());
+  for (const auto& layer : this->_layers)
+  {
+    const std::vector<float> layer_weights = layer.GetAdjustedWeights(size);
+    weights.insert(weights.end(), layer_weights.begin(), layer_weights.end());
+  }
+  const std::vector<float> head_rechannel_weights = this->_head_rechannel.GetAdjustedWeights(size);
+  weights.insert(weights.end(), head_rechannel_weights.begin(), head_rechannel_weights.end());
+  return weights;
+}
+
+void nam::adjustable::wavenet::_LayerArray::SetMaxBufferSize(const int maxBufferSize)
+{
+  _rechannel.SetMaxBufferSize(maxBufferSize);
+  _head_rechannel.SetMaxBufferSize(maxBufferSize);
+  for (auto it = _layers.begin(); it != _layers.end(); ++it)
+  {
+    it->SetMaxBufferSize(maxBufferSize);
+  }
+}
+
+void nam::adjustable::wavenet::_LayerArray::advance_buffers_(const int num_frames)
+{
+  this->_buffer_start += num_frames;
+}
+
+long nam::adjustable::wavenet::_LayerArray::get_receptive_field() const
+{
+  long result = 0;
+  for (size_t i = 0; i < this->_layers.size(); i++)
+    result += this->_layers[i].get_dilation() * (this->_layers[i].get_kernel_size() - 1);
+  return result;
+}
+
+void nam::adjustable::wavenet::_LayerArray::prepare_for_frames_(const long num_frames)
+{
+  // Example:
+  // _buffer_start = 0
+  // num_frames = 64
+  // buffer_size = 64
+  // -> this will write on indices 0 through 63, inclusive.
+  // -> No illegal writes.
+  // -> no rewind needed.
+  if (this->_buffer_start + num_frames > this->_get_buffer_size())
+    this->_rewind_buffers_();
+}
+
+void nam::adjustable::wavenet::_LayerArray::process_(const Eigen::MatrixXf& layer_inputs,
+                                                     const Eigen::MatrixXf& condition, Eigen::MatrixXf& head_inputs,
+                                                     Eigen::MatrixXf& layer_outputs, Eigen::MatrixXf& head_outputs,
+                                                     const int num_frames)
+{
+  this->_rechannel.process_(layer_inputs, num_frames);
+  this->_layer_buffers[0].middleCols(this->_buffer_start, num_frames) = _rechannel.GetOutput(num_frames);
+  const size_t last_layer = this->_layers.size() - 1;
+  for (size_t i = 0; i < this->_layers.size(); i++)
+  {
+    this->_layers[i].process_(this->_layer_buffers[i], condition, head_inputs,
+                              i == last_layer ? layer_outputs : this->_layer_buffers[i + 1], this->_buffer_start,
+                              i == last_layer ? 0 : this->_buffer_start, num_frames);
+  }
+  _head_rechannel.process_(head_inputs, num_frames);
+  head_outputs.leftCols(num_frames) = _head_rechannel.GetOutput(num_frames);
+}
+
+void nam::adjustable::wavenet::_LayerArray::set_num_frames_(const long num_frames)
+{
+  // Wavenet checks for unchanged num_frames; if we made it here, there's
+  // something to do.
+  if (LAYER_ARRAY_BUFFER_SIZE - num_frames < this->_get_receptive_field())
+  {
+    std::stringstream ss;
+    ss << "Asked to accept a buffer of " << num_frames << " samples, but the buffer is too short ("
+       << LAYER_ARRAY_BUFFER_SIZE << ") to get out of the recptive field (" << this->_get_receptive_field()
+       << "); copy errors could occur!\n";
+    throw std::runtime_error(ss.str().c_str());
+  }
+  for (size_t i = 0; i < this->_layers.size(); i++)
+    this->_layers[i].set_num_frames_(num_frames);
+}
+
+void nam::adjustable::wavenet::_LayerArray::set_weights_(std::vector<float>::iterator& weights)
+{
+  this->_rechannel.set_weights_(weights);
+  for (size_t i = 0; i < this->_layers.size(); i++)
+    this->_layers[i].set_weights_(weights);
+  this->_head_rechannel.set_weights_(weights);
+}
+
+long nam::adjustable::wavenet::_LayerArray::get_channels() const
+{
+  return this->_layers.size() > 0 ? this->_layers[0].get_channels() : 0;
+}
+
+long nam::adjustable::wavenet::_LayerArray::_get_receptive_field() const
+{
+  // TODO remove this and use get_receptive_field() instead!
+  long res = 1;
+  for (size_t i = 0; i < this->_layers.size(); i++)
+    res += (this->_layers[i].get_kernel_size() - 1) * this->_layers[i].get_dilation();
+  return res;
+}
+
+void nam::adjustable::wavenet::_LayerArray::_rewind_buffers_()
+// Consider wrapping instead...
+// Can make this smaller--largest dilation, not receptive field!
+{
+  const long start = this->_get_receptive_field() - 1;
+  for (size_t i = 0; i < this->_layer_buffers.size(); i++)
+  {
+    const long d = (this->_layers[i].get_kernel_size() - 1) * this->_layers[i].get_dilation();
+    this->_layer_buffers[i].middleCols(start - d, d) = this->_layer_buffers[i].middleCols(this->_buffer_start - d, d);
+  }
+  this->_buffer_start = start;
+}
+
+// Head =======================================================================
+
+nam::adjustable::wavenet::_Head::_Head(const int input_size, const int num_layers, const int channels,
+                                       const std::string activation)
+: _channels(channels)
+, _head(num_layers > 0 ? channels : input_size, 1, true)
+, _activation(activations::Activation::get_activation(activation))
+{
+  assert(num_layers > 0);
+  int dx = input_size;
+  for (int i = 0; i < num_layers; i++)
+  {
+    this->_layers.push_back(Conv1x1(dx, i == num_layers - 1 ? 1 : channels, true));
+    dx = channels;
+    if (i < num_layers - 1)
+      this->_buffers.push_back(Eigen::MatrixXf());
+  }
+}
+
+void nam::adjustable::wavenet::_Head::Reset(const double sampleRate, const int maxBufferSize)
+{
+  set_num_frames_((long)maxBufferSize);
+}
+
+void nam::adjustable::wavenet::_Head::set_weights_(std::vector<float>::iterator& weights)
+{
+  for (size_t i = 0; i < this->_layers.size(); i++)
+    this->_layers[i].set_weights_(weights);
+}
+
+void nam::adjustable::wavenet::_Head::process_(Eigen::MatrixXf& inputs, Eigen::MatrixXf& outputs)
+{
+  const size_t num_layers = this->_layers.size();
+  this->_apply_activation_(inputs);
+  if (num_layers == 1)
+    outputs = this->_layers[0].process(inputs);
+  else
+  {
+    this->_buffers[0] = this->_layers[0].process(inputs);
+    for (size_t i = 1; i < num_layers; i++)
+    { // Asserted > 0 layers
+      this->_apply_activation_(this->_buffers[i - 1]);
+      if (i < num_layers - 1)
+        this->_buffers[i] = this->_layers[i].process(this->_buffers[i - 1]);
+      else
+        outputs = this->_layers[i].process(this->_buffers[i - 1]);
+    }
+  }
+}
+
+void nam::adjustable::wavenet::_Head::set_num_frames_(const long num_frames)
+{
+  for (size_t i = 0; i < this->_buffers.size(); i++)
+  {
+    if (this->_buffers[i].rows() == this->_channels && this->_buffers[i].cols() == num_frames)
+      continue; // Already has correct size
+    this->_buffers[i].resize(this->_channels, num_frames);
+    this->_buffers[i].setZero(); // Shouldn't be needed--these are written to before they're used.
+  }
+}
+
+void nam::adjustable::wavenet::_Head::_apply_activation_(Eigen::MatrixXf& x)
+{
+  this->_activation->apply(x);
+}
+
+// WaveNet ====================================================================
+
+nam::adjustable::wavenet::TemplateModel::TemplateModel(
+  const std::vector<nam::adjustable::wavenet::LayerArrayParams>& layer_array_params, const float head_scale,
+  const bool with_head, std::vector<float> weights, const double expected_sample_rate)
+: DSP(expected_sample_rate)
+, _head_scale(head_scale)
+{
+  if (with_head)
+    throw std::runtime_error("Head not implemented!");
+  for (size_t i = 0; i < layer_array_params.size(); i++)
+  {
+    this->_layer_arrays.push_back(nam::adjustable::wavenet::_LayerArray(
+      layer_array_params[i].input_size, layer_array_params[i].condition_size, layer_array_params[i].head_size,
+      layer_array_params[i].channels, layer_array_params[i].kernel_size, layer_array_params[i].dilations,
+      layer_array_params[i].activation, layer_array_params[i].gated, layer_array_params[i].head_bias));
+    this->_layer_array_outputs.push_back(Eigen::MatrixXf(layer_array_params[i].channels, 0));
+    if (i == 0)
+      this->_head_arrays.push_back(Eigen::MatrixXf(layer_array_params[i].channels, 0));
+    if (i > 0)
+      if (layer_array_params[i].channels != layer_array_params[i - 1].head_size)
+      {
+        std::stringstream ss;
+        ss << "channels of layer " << i << " (" << layer_array_params[i].channels
+           << ") doesn't match head_size of preceding layer (" << layer_array_params[i - 1].head_size << "!\n";
+        throw std::runtime_error(ss.str().c_str());
+      }
+    this->_head_arrays.push_back(Eigen::MatrixXf(layer_array_params[i].head_size, 0));
+  }
+  this->_head_output.resize(1, 0); // Mono output!
+  this->set_weights_(weights);
+
+  mPrewarmSamples = 1;
+  for (size_t i = 0; i < this->_layer_arrays.size(); i++)
+    mPrewarmSamples += this->_layer_arrays[i].get_receptive_field();
+}
+
+void nam::adjustable::wavenet::TemplateModel::set_weights_(std::vector<float>& weights)
+{
+  std::vector<float>::iterator it = weights.begin();
+  for (size_t i = 0; i < this->_layer_arrays.size(); i++)
+    this->_layer_arrays[i].set_weights_(it);
+  // this->_head.set_params_(it);
+  this->_head_scale = *(it++);
+  if (it != weights.end())
+  {
+    std::stringstream ss;
+    for (size_t i = 0; i < weights.size(); i++)
+      if (weights[i] == *it)
+      {
+        ss << "Weight mismatch: assigned " << i + 1 << " weights, but " << weights.size() << " were provided.";
+        throw std::runtime_error(ss.str().c_str());
+      }
+    ss << "Weight mismatch: provided " << weights.size() << " weights, but the model expects more.";
+    throw std::runtime_error(ss.str().c_str());
+  }
+}
+
+void nam::adjustable::wavenet::TemplateModel::SetMaxBufferSize(const int maxBufferSize)
+{
+  DSP::SetMaxBufferSize(maxBufferSize);
+
+  this->_condition.resize(this->_get_condition_dim(), maxBufferSize);
+  for (size_t i = 0; i < this->_head_arrays.size(); i++)
+    this->_head_arrays[i].resize(this->_head_arrays[i].rows(), maxBufferSize);
+  for (size_t i = 0; i < this->_layer_array_outputs.size(); i++)
+    this->_layer_array_outputs[i].resize(this->_layer_array_outputs[i].rows(), maxBufferSize);
+  this->_head_output.resize(this->_head_output.rows(), maxBufferSize);
+  this->_head_output.setZero();
+
+  for (size_t i = 0; i < this->_layer_arrays.size(); i++)
+    this->_layer_arrays[i].SetMaxBufferSize(maxBufferSize);
+  // this->_head.SetMaxBufferSize(maxBufferSize);
+}
+
+void nam::adjustable::wavenet::TemplateModel::_advance_buffers_(const int num_frames)
+{
+  for (size_t i = 0; i < this->_layer_arrays.size(); i++)
+    this->_layer_arrays[i].advance_buffers_(num_frames);
+}
+
+void nam::adjustable::wavenet::TemplateModel::_prepare_for_frames_(const long num_frames)
+{
+  for (size_t i = 0; i < this->_layer_arrays.size(); i++)
+    this->_layer_arrays[i].prepare_for_frames_(num_frames);
+}
+
+void nam::adjustable::wavenet::TemplateModel::_set_condition_array(NAM_SAMPLE* input, const int num_frames)
+{
+  for (int j = 0; j < num_frames; j++)
+  {
+    this->_condition(0, j) = input[j];
+  }
+}
+
+void nam::adjustable::wavenet::TemplateModel::process(NAM_SAMPLE* input, NAM_SAMPLE* output, const int num_frames)
+{
+  assert(num_frames <= mMaxBufferSize);
+  this->_prepare_for_frames_(num_frames);
+  this->_set_condition_array(input, num_frames);
+
+  // Main layer arrays:
+  // Layer-to-layer
+  // Sum on head output
+  this->_head_arrays[0].setZero();
+  for (size_t i = 0; i < this->_layer_arrays.size(); i++)
+    this->_layer_arrays[i].process_(i == 0 ? this->_condition : this->_layer_array_outputs[i - 1], this->_condition,
+                                    this->_head_arrays[i], this->_layer_array_outputs[i], this->_head_arrays[i + 1],
+                                    num_frames);
+  // this->_head.process_(
+  //   this->_head_input,
+  //   this->_head_output
+  //);
+  //  Copy to required output array
+  //  Hack: apply head scale here; revisit when/if I activate the head.
+  //  assert(this->_head_output.rows() == 1);
+
+  const long final_head_array = this->_head_arrays.size() - 1;
+  assert(this->_head_arrays[final_head_array].rows() == 1);
+  for (int s = 0; s < num_frames; s++)
+  {
+    const float out = this->_head_scale * this->_head_arrays[final_head_array](0, s);
+    output[s] = out;
+  }
+
+  // Finalize to prepare for the next call:
+  this->_advance_buffers_(num_frames);
+}
+
+std::unique_ptr<nam::wavenet::WaveNet> nam::adjustable::wavenet::TemplateModel::CreateAdjusted(const int size) const
+{
+  if (size < 1)
+  {
+    throw std::runtime_error("Size must be at least 1");
+  }
+  if (size > this->GetMaxAdjustedSize())
+  {
+    throw std::runtime_error("Size must be less than the maximum adjusted size");
+  }
+
+  const std::vector<nam::wavenet::LayerArrayParams> layer_array_params = GetAdjustedLayerArrayParams(size);
+  const float head_scale = _head_scale;
+  const bool with_head = false;
+  const std::vector<float> weights = GetAdjustedWeights(size);
+  const double expected_sample_rate = this->GetExpectedSampleRate();
+
+  // Create the adjusted model using the weights and LayerArrayParams.
+  return std::make_unique<nam::wavenet::WaveNet>(
+    layer_array_params, head_scale, with_head, weights, expected_sample_rate);
+}
+
+std::vector<nam::wavenet::LayerArrayParams> nam::adjustable::wavenet::TemplateModel::GetAdjustedLayerArrayParams(
+  const int size) const
+{
+  std::vector<nam::wavenet::LayerArrayParams> result;
+  for (const auto& layer_array : this->_layer_arrays)
+  {
+    result.push_back(layer_array.GetAdjustedLayerArrayParams(size));
+  }
+  return result;
+}
+
+std::vector<float> nam::adjustable::wavenet::TemplateModel::GetAdjustedWeights(const int size) const
+{
+  std::vector<float> weights;
+  for (const auto& layer_array : this->_layer_arrays)
+  {
+    const std::vector<float> layer_array_weights = layer_array.GetAdjustedWeights(size);
+    weights.insert(weights.end(), layer_array_weights.begin(), layer_array_weights.end());
+  }
+  weights.push_back(this->_head_scale);
+
+  // And there's no head on this model.
+
+  return weights;
+}
