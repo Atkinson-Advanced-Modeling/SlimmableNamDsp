@@ -50,7 +50,7 @@ private:
     if (mAdjustedModelStaged)
     {
       mAdjustedModel = std::move(mAdjustedModelStaged);
-      mAdjustedModelStaged = nullptr;
+      mAdjustedModelStaged.reset();
     }
   }
   // Keep a template of the model from which we'll create the adjusted versions.
