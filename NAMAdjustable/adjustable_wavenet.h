@@ -1,3 +1,4 @@
+#pragma once
 // Abstract class for adjustable-size NAMs with any architecture that defines size adjustment.
 
 #include <memory>
@@ -27,9 +28,14 @@ public:
   virtual ~Model() = default;
   void AdjustSize(const int size)
   {
+    if (size == lastSize)
+    {
+      return;
+    }
     auto temp = mTemplateModel->CreateAdjusted(size);
     temp->Reset(this->GetExpectedSampleRate(), this->GetMaxBufferSize());
     mAdjustedModelStaged = std::move(temp);
+    lastSize = size;
   };
 
   void process(NAM_SAMPLE* input, NAM_SAMPLE* output, const int num_frames) override
@@ -59,6 +65,8 @@ private:
   std::unique_ptr<nam::wavenet::WaveNet> mAdjustedModel = nullptr;
   // Staging area
   std::unique_ptr<nam::wavenet::WaveNet> mAdjustedModelStaged = nullptr;
+
+  int lastSize = -1;
 };
 }; // namespace wavenet
 }; // namespace adjustable
