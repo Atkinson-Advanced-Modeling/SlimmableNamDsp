@@ -9,7 +9,7 @@
 
 namespace nam
 {
-namespace adjustable
+namespace slimmable
 {
 namespace wavenet
 {
@@ -21,6 +21,9 @@ public:
                const int dilation);
 
   std::vector<float> GetAdjustedWeights(const int size, const bool gated) const;
+
+protected:
+  bool has_bias() const { return this->_bias.size() > 0; };
 };
 
 // Extend Conv1x1 base class
@@ -32,6 +35,9 @@ public:
   {
   }
   std::vector<float> GetAdjustedWeights(const int size) const;
+
+protected:
+  bool has_bias() const { return this->_bias.size() > 0; };
 };
 
 // And the 1x1 conv that's the input mixer has slightly different behavior
@@ -43,6 +49,9 @@ public:
   {
   }
   std::vector<float> GetAdjustedWeights(const int size) const;
+
+protected:
+  bool has_bias() const { return this->_bias.size() > 0; };
 };
 
 // Input rechannel changes output channels, but not input (assume one layer array for the moment)
@@ -54,6 +63,9 @@ public:
   {
   }
   std::vector<float> GetAdjustedWeights(const int size) const;
+
+protected:
+  bool has_bias() const { return this->_bias.size() > 0; };
 };
 
 // Head rechannel changes input channels, but not output (assume one layer array for the moment)
@@ -65,6 +77,7 @@ public:
   {
   }
   std::vector<float> GetAdjustedWeights(const int size) const;
+  bool has_bias() const { return this->_bias.size() > 0; };
 };
 
 class _Layer
@@ -273,5 +286,5 @@ private:
   int PrewarmSamples() override { return mPrewarmSamples; };
 };
 }; // namespace wavenet
-}; // namespace adjustable
+}; // namespace slimmable
 }; // namespace nam

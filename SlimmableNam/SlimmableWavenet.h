@@ -2,15 +2,18 @@
 // Abstract class for adjustable-size NAMs with any architecture that defines size adjustment.
 
 #include <memory>
+#include <vector>
 
 #include "../../NeuralAmpModelerCore/NAM/dsp.h"
 #include "../../NeuralAmpModelerCore/NAM/wavenet.h"
+#include "../../NeuralAmpModelerCore/NAM/registry.h"
+#include "json.hpp"
 
 #include "_wavenet.h"
 
 namespace nam
 {
-namespace adjustable
+namespace slimmable
 {
 namespace wavenet
 {
@@ -19,14 +22,14 @@ class Model : public ::nam::DSP
 {
 public:
   // From a template model
-  Model(std::unique_ptr<nam::adjustable::wavenet::TemplateModel> model, const double expected_sample_rate)
+  Model(std::unique_ptr<nam::slimmable::wavenet::TemplateModel> model, const double expected_sample_rate)
   : DSP(expected_sample_rate)
   {
     mTemplateModel = std::move(model);
-    AdjustSize(mTemplateModel->GetMaxAdjustedSize());
+    SetSlimmableSize(mTemplateModel->GetMaxAdjustedSize());
   };
   virtual ~Model() = default;
-  void AdjustSize(const int size)
+  void SetSlimmableSize(const int size)
   {
     if (size == lastSize)
     {
@@ -60,7 +63,7 @@ private:
     }
   }
   // Keep a template of the model from which we'll create the adjusted versions.
-  std::unique_ptr<nam::adjustable::wavenet::TemplateModel> mTemplateModel = nullptr;
+  std::unique_ptr<nam::slimmable::wavenet::TemplateModel> mTemplateModel = nullptr;
   // And the adjusted-size model that's currently in use.
   std::unique_ptr<nam::wavenet::WaveNet> mAdjustedModel = nullptr;
   // Staging area
@@ -68,6 +71,26 @@ private:
 
   int lastSize = -1;
 };
+
+// Factory to instantiate from nlohmann json
+inline std::unique_ptr<DSP> Factory(const nlohmann::json& config, std::vector<float>& weights,
+                                    const double expectedSampleRate)
+{
+  std::vector<nam::slimmable::wavenet::LayerArrayParams> layer_array_params;
+  for (size_t i = 0; i < config["layers"].size(); i++)
+  {
+    nlohmann::json layer_config = config["layers"][i];
+    layer_array_params.push_back(nam::slimmable::wavenet::LayerArrayParams(
+      layer_config["input_size"], layer_config["condition_size"], layer_config["head_size"], layer_config["channels"],
+      layer_config["kernel_size"], layer_config["dilations"], layer_config["activation"], layer_config["gated"],
+      layer_config["head_bias"]));
+  }
+  const bool with_head = !config["head"].is_null();
+  const float head_scale = config["head_scale"];
+  auto template_model = std::make_unique<nam::slimmable::wavenet::TemplateModel>(
+    layer_array_params, head_scale, with_head, weights, expectedSampleRate);
+  return std::make_unique<nam::slimmable::wavenet::Model>(std::move(template_model), expectedSampleRate);
+}
 }; // namespace wavenet
-}; // namespace adjustable
+}; // namespace slimmable
 }; // namespace nam
