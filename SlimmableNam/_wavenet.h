@@ -5,7 +5,7 @@
 
 #include <Eigen/Dense>
 
-#include "dsp.h"
+#include "../../NeuralAmpModelerCore/NAM/dsp.h"
 
 namespace nam
 {
